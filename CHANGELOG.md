@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add `Video.reset_controls(exclude=())` to reset the controls of a V4L2 camera to the default values reported by the driver, and `ControlReset` for its result. USB cameras keep control values set by a previous app (e.g. manual exposure) until they are unplugged. Call it via `V4LCameraCapture.configure(lambda video: video.reset_controls())` right after opening the camera.
+- `Video.reset_controls()` skips controls that the camera lists but fails to describe (`EIO`, e.g. "Focus, Absolute" of SANWA CMS-V51BK), so that the controls after them are also reset, and warns if the enumeration of controls stops with another error or after too many failed queries.
 - `Video.set_exposure_time(None)` now falls back to `V4L2_EXPOSURE_APERTURE_PRIORITY` when the camera rejects `V4L2_EXPOSURE_AUTO`. Many USB cameras (e.g. SANWA CMS-V51BK, Logitech C922 / C615) accept only aperture priority as automatic exposure, so they could not be brought back from manual exposure.
 
 ## 2.23.0 (2026-11-16)
