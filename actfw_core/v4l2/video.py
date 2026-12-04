@@ -14,7 +14,7 @@ import warnings
 from ctypes import *
 from ctypes.util import find_library
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional
 
 from actfw_core.linux.ioctl import _IOR, _IOW, _IOWR
 from actfw_core.v4l2.control import *
@@ -1312,6 +1312,49 @@ class Video(object):
     _UNRESETTABLE_CTRL_FLAGS = (
         V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_WRITE_ONLY | V4L2_CTRL_FLAG_INACTIVE
     )
+    # How many failed queries (EIO) one enumeration of controls skips. Each skipped query is a USB
+    # control request that the camera answers with an error, so the limit bounds the time spent.
+    _MAX_SKIPPED_CTRL_QUERIES = 64
+
+    def _query_controls(self) -> Iterator[queryctrl]:
+        """Enumerate the controls with VIDIOC_QUERYCTRL and V4L2_CTRL_FLAG_NEXT_CTRL."""
+        last_id = 0  # ID of the last control found
+        next_id = 0  # ID to search from
+        skipped = 0
+        while True:
+            qctrl = queryctrl()
+            qctrl.id = next_id | V4L2_CTRL_FLAG_NEXT_CTRL
+            if self._ioctl(_VIDIOC.QUERYCTRL, byref(qctrl)) != -1:
+                last_id = next_id = qctrl.id
+                yield qctrl
+                continue
+            e = get_errno()
+            if e == errno.EINVAL or (e == errno.ENOTTY and last_id == 0 and skipped == 0):
+                return  # no more controls (ENOTTY: the device has no controls at all)
+            if e == errno.EIO:
+                if skipped < self._MAX_SKIPPED_CTRL_QUERIES:
+                    # uvcvideo returns EIO when the camera rejects a query for the next control (it
+                    # answers that the control or the request is invalid), e.g. SANWA CMS-V51BK lists
+                    # "Focus, Absolute" but rejects queries for it. The ID of that control is unknown,
+                    # so search again from the next ID.
+                    # Known limitation: if the failing control is farther from the last control found
+                    # than the queries left before the limit, this gives up and warns. This happens
+                    # when the first control of a class fails: uvcvideo reports the heading of a class
+                    # (e.g. "Camera Controls", 0x009a0001) without asking the camera, and the first
+                    # control of a class is 0x8ff or more IDs after it (V4L2_CID_CAMERA_CLASS_BASE is
+                    # 0x009a0900).
+                    next_id += 1
+                    skipped += 1
+                    continue
+                reason = f"gave up after {skipped + 1} queries failed with EIO"
+            else:
+                reason = f"failed with {errno.errorcode.get(e, e)}"
+            warnings.warn(
+                f"{self.device}: enumeration of controls stopped after control 0x{last_id:08x} "
+                f"(searching from 0x{next_id:08x}): {reason}; controls after it may be left as they are",
+                RuntimeWarning,
+            )
+            return
 
     def reset_controls(self, exclude: Iterable[int] = ()) -> List[ControlReset]:
         """
@@ -1323,11 +1366,28 @@ class Video(object):
         manual exposure until it is unplugged, even if the next app does not touch the exposure.
         Calling this right after opening the camera makes the app start from the camera's defaults.
 
+        The default value of a control is not always the value the camera starts with when it is
+        plugged in. For example, SANWA CMS-V51BK starts with ``Exposure, Dynamic Framerate``
+        (``V4L2_CID.EXPOSURE_AUTO_PRIORITY``) enabled, which lets the camera lower the frame rate to
+        expose longer in a dim room, but reports 0 (disabled) as its default; after resetting it, the
+        camera holds the configured frame rate (e.g. 30 fps) instead of lowering it, so the image gets
+        darker in a dim room and can be almost black (e.g. lit only by daylight through a window).
+        So this may change the image even if no app has changed the camera. Pass such controls in
+        ``exclude`` to keep their current values
+        (e.g. ``exclude=[V4L2_CID.EXPOSURE_AUTO_PRIORITY]``). Logging the returned list is recommended,
+        so that which controls were reset can be traced later.
+
         The default values are queried from the driver (``VIDIOC_QUERYCTRL``). Only integer, boolean
         and menu controls are reset. Controls that are disabled, read-only, write-only or inactive
         (driven by an automatic mode, e.g. the exposure time in automatic exposure) are left as they
         are. Since resetting an automatic mode changes which controls are inactive, the controls are
         scanned twice.
+
+        Some cameras list controls that fail to be queried (``EIO``, e.g. ``Focus, Absolute`` of
+        SANWA CMS-V51BK); such controls are skipped, up to a limit of failed queries per scan. If the
+        enumeration stops because of another error or the limit, a :class:`RuntimeWarning` is issued,
+        the controls after that point may be left as they are, and the returned list covers only the
+        controls that were found.
 
         Example:
 
@@ -1343,14 +1403,14 @@ class Video(object):
 
         Returns:
             list of :class:`ControlReset`: controls whose value differed from the default,
-            in the order they were found. Empty if every control already had its default value.
+            in the order they were found; ``ok`` tells whether the driver accepted the default value.
+            Empty if no control needed a reset; controls in ``exclude`` and controls left as they are
+            (see above) are not checked.
         """
         exclude = set(int(cid) for cid in exclude)
         resets: Dict[int, ControlReset] = {}
         for _ in range(2):
-            qctrl = queryctrl()
-            qctrl.id = V4L2_CTRL_FLAG_NEXT_CTRL
-            while self._ioctl(_VIDIOC.QUERYCTRL, byref(qctrl)) != -1:
+            for qctrl in self._query_controls():
                 cid = qctrl.id
                 if (
                     cid not in exclude
@@ -1362,8 +1422,6 @@ class Video(object):
                         # keep the value before the first attempt
                         before = resets[cid].before if cid in resets else reset.before
                         resets[cid] = ControlReset(reset.id, reset.name, before, reset.default, reset.ok)
-                qctrl = queryctrl()
-                qctrl.id = cid | V4L2_CTRL_FLAG_NEXT_CTRL
         return list(resets.values())
 
     def _reset_control(self, qctrl: queryctrl) -> Optional[ControlReset]:
