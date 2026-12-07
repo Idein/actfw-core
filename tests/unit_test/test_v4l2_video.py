@@ -2,6 +2,7 @@
 
 import ctypes
 import errno
+import warnings
 from typing import Dict, List, Optional, Set
 
 import pytest
@@ -33,13 +34,27 @@ class FakeCamera:
 
     Like the uvcvideo driver, a control becomes inactive while its automatic mode is enabled
     (`auto_of`: control ID -> (ID of the mode control, values of the mode meaning automatic)).
+
+    `broken` (control ID -> errno) lists controls that the enumeration reaches but whose query fails,
+    like a control that a camera advertises but does not implement. `queryctrl_errno` makes every
+    VIDIOC_QUERYCTRL fail, like a device without controls (ENOTTY).
     """
 
-    def __init__(self, controls: List[FakeControl], auto_of=None, rejected: Optional[Dict[int, Set[int]]] = None):
+    def __init__(
+        self,
+        controls: List[FakeControl],
+        auto_of=None,
+        rejected: Optional[Dict[int, Set[int]]] = None,
+        broken: Optional[Dict[int, int]] = None,
+        queryctrl_errno: Optional[int] = None,
+    ):
         self.controls = {c.id: c for c in controls}
         self.auto_of = auto_of or {}
         self.rejected = rejected or {}
+        self.broken = {int(cid): e for cid, e in (broken or {}).items()}
+        self.queryctrl_errno = queryctrl_errno
         self.writes: List[tuple] = []
+        self.queries = 0
 
     def flags(self, c: FakeControl) -> int:
         flags = c.flags
@@ -53,10 +68,15 @@ class FakeCamera:
         obj = arg._obj
         if request == _VIDIOC.QUERYCTRL:
             assert obj.id & V4L2_CTRL_FLAG_NEXT_CTRL
+            self.queries += 1
+            if self.queryctrl_errno is not None:
+                return self.fail(self.queryctrl_errno)
             after = obj.id & ~V4L2_CTRL_FLAG_NEXT_CTRL
-            ids = sorted(cid for cid in self.controls if cid > after)
+            ids = sorted(cid for cid in [*self.controls, *self.broken] if cid > after)
             if not ids:
                 return self.fail(errno.EINVAL)
+            if ids[0] in self.broken:
+                return self.fail(self.broken[ids[0]])
             c = self.controls[ids[0]]
             obj.id = c.id
             obj.type = c.type
@@ -91,6 +111,7 @@ class FakeCamera:
 
 def make_video(camera: FakeCamera) -> Video:
     video = Video.__new__(Video)  # skip opening a device
+    video.device = "/dev/video0"
     video._ioctl = camera.ioctl
     return video
 
@@ -280,6 +301,134 @@ def test_reset_controls_keeps_the_first_value_of_a_control_reset_twice() -> None
     video._ioctl = ioctl
 
     assert video.reset_controls() == [ControlReset(V4L2_CID.GAIN, "Gain", 68, 64, True)]
+
+
+def camera_with_broken_focus(error: int) -> FakeCamera:
+    """Like SANWA CMS-V51BK: "Focus, Absolute" is listed between "Tilt, Absolute" and "Zoom, Absolute",
+    but its query fails."""
+    return FakeCamera(
+        [
+            FakeControl(V4L2_CID.TILT_ABSOLUTE, "Tilt, Absolute", 0, 0),
+            FakeControl(V4L2_CID.ZOOM_ABSOLUTE, "Zoom, Absolute", 1, 0),
+        ],
+        broken={V4L2_CID.FOCUS_ABSOLUTE: error},
+    )
+
+
+def test_reset_controls_skips_controls_that_fail_with_eio() -> None:
+    camera = camera_with_broken_focus(errno.EIO)
+    video = make_video(camera)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        resets = video.reset_controls()
+
+    assert [str(r) for r in resets] == ["Zoom, Absolute: 1 -> 0"]
+    assert camera.controls[V4L2_CID.ZOOM_ABSOLUTE].value == 0
+
+
+def test_reset_controls_skips_several_ids_up_to_the_failing_control() -> None:
+    # The query fails while searching from "Tilt, Absolute", Tilt + 1 and Tilt + 2, as the failing
+    # control ("Focus, Automatic Continuous") is 3 IDs away.
+    camera = FakeCamera(
+        [
+            FakeControl(V4L2_CID.TILT_ABSOLUTE, "Tilt, Absolute", 0, 0),
+            FakeControl(V4L2_CID.ZOOM_ABSOLUTE, "Zoom, Absolute", 1, 0),
+        ],
+        broken={V4L2_CID.FOCUS_AUTO: errno.EIO},
+    )
+    video = make_video(camera)
+
+    resets = video.reset_controls()
+
+    assert [str(r) for r in resets] == ["Zoom, Absolute: 1 -> 0"]
+    gap = V4L2_CID.FOCUS_AUTO - V4L2_CID.TILT_ABSOLUTE
+    # each of the 2 scans: 2 controls found, `gap` failed queries and the final EINVAL
+    assert camera.queries == 2 * (2 + gap + 1)
+
+
+def test_reset_controls_stops_on_errors_other_than_eio() -> None:
+    # e.g. a camera that does not answer at all: retrying would wait for the timeout again
+    camera = camera_with_broken_focus(errno.ETIMEDOUT)
+    video = make_video(camera)
+
+    match = r"stopped after control 0x009a0909 \(searching from 0x009a0909\): failed with ETIMEDOUT"
+    with pytest.warns(RuntimeWarning, match=match):
+        resets = video.reset_controls()
+
+    assert resets == []
+    assert camera.controls[V4L2_CID.ZOOM_ABSOLUTE].value == 1
+    # each of the 2 scans: "Tilt, Absolute" and the failed query, which is not retried
+    assert camera.queries == 2 * 2
+
+
+def camera_with_eio_run(n: int) -> FakeCamera:
+    """Brightness, then n IDs in a row whose query fails with EIO, then a control to reset."""
+    first = int(V4L2_CID.BRIGHTNESS)
+    return FakeCamera(
+        [FakeControl(first, "Brightness", 0, 0), FakeControl(first + n + 1, "Late", 1, 0)],
+        broken={first + 1 + i: errno.EIO for i in range(n)},
+    )
+
+
+def test_reset_controls_skips_up_to_the_limit() -> None:
+    camera = camera_with_eio_run(Video._MAX_SKIPPED_CTRL_QUERIES)
+    video = make_video(camera)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        resets = video.reset_controls()
+
+    assert [str(r) for r in resets] == ["Late: 1 -> 0"]
+
+
+def test_reset_controls_gives_up_after_the_limit() -> None:
+    limit = Video._MAX_SKIPPED_CTRL_QUERIES
+    camera = camera_with_eio_run(limit + 1)
+    video = make_video(camera)
+
+    with pytest.warns(RuntimeWarning, match=f"gave up after {limit + 1} queries failed with EIO"):
+        resets = video.reset_controls()
+
+    assert resets == []
+    assert camera.controls[int(V4L2_CID.BRIGHTNESS) + limit + 2].value == 1
+    # each of the 2 scans: "Brightness" and limit + 1 failed queries
+    assert camera.queries == 2 * (1 + limit + 1)
+
+
+def test_reset_controls_counts_failed_queries_of_a_scan_together() -> None:
+    # The limit is for a whole scan: a control found between the failed queries does not restart the count.
+    limit = Video._MAX_SKIPPED_CTRL_QUERIES
+    before_mid = limit // 2
+    after_mid = limit + 1 - before_mid
+    first = int(V4L2_CID.BRIGHTNESS)
+    mid = first + before_mid + 1
+    late = mid + after_mid + 1
+    camera = FakeCamera(
+        [FakeControl(first, "Brightness", 0, 0), FakeControl(mid, "Mid", 0, 0), FakeControl(late, "Late", 1, 0)],
+        broken={
+            **{first + 1 + i: errno.EIO for i in range(before_mid)},
+            **{mid + 1 + i: errno.EIO for i in range(after_mid)},
+        },
+    )
+    video = make_video(camera)
+
+    with pytest.warns(RuntimeWarning, match=f"stopped after control 0x{mid:08x} .*gave up after {limit + 1} queries"):
+        resets = video.reset_controls()
+
+    assert resets == []
+    assert camera.controls[late].value == 1
+    # each of the 2 scans: "Brightness", "Mid" and limit + 1 failed queries
+    assert camera.queries == 2 * (2 + limit + 1)
+
+
+def test_reset_controls_on_a_device_without_controls() -> None:
+    camera = FakeCamera([], queryctrl_errno=errno.ENOTTY)
+    video = make_video(camera)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert video.reset_controls() == []
 
 
 @pytest.mark.parametrize("value", [None, 7])
