@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.24.0 (2026-12-07)
+
 - Add `Video.reset_controls()`, which resets the controls of a V4L2 camera to their default values.
   - Call it right after opening the camera, because USB cameras can keep values set by a previous app (e.g. manual exposure).
 - Fix `Video.set_exposure_time(None)` leaving cameras in manual exposure when they accept only `V4L2_EXPOSURE_APERTURE_PRIORITY` as automatic exposure, as many USB cameras do.
